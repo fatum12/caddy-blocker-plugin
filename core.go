@@ -3,7 +3,10 @@ package caddyblocker
 import (
 	"fmt"
 	"net"
+	"os"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/oschwald/geoip2-golang"
@@ -40,12 +43,26 @@ type BlockerCore struct {
 	// BlockASNs lists Autonomous System Numbers whose traffic should be blocked.
 	BlockASNs []uint `json:"block_asns,omitempty"`
 
+	// BlockASNsFiles lists files containing Autonomous System Numbers to block.
+	// Files are read during Provision and their entries are appended to
+	// BlockASNs. Each file contains whitespace-separated values with '#'
+	// comments running to the end of the line.
+	BlockASNsFiles []string `json:"block_asns_files,omitempty"`
+
 	// BlockCIDRs lists CIDR ranges whose traffic should be blocked
 	// (e.g. ["192.0.2.0/24", "2001:db8::/32"]).
 	BlockCIDRs []string `json:"block_cidrs,omitempty"`
 
+	// BlockCIDRsFiles lists files containing CIDR ranges to block. Files are
+	// read during Provision and their entries are appended to BlockCIDRs.
+	BlockCIDRsFiles []string `json:"block_cidrs_files,omitempty"`
+
 	// BlockIPs lists individual IP addresses to block.
 	BlockIPs []string `json:"block_ips,omitempty"`
+
+	// BlockIPsFiles lists files containing IP addresses to block. Files are
+	// read during Provision and their entries are appended to BlockIPs.
+	BlockIPsFiles []string `json:"block_ips_files,omitempty"`
 
 	// AllowCountries, AllowContinents, AllowASNs, AllowCIDRs, AllowIPs mirror
 	// their Block counterparts but grant access. Allow rules are evaluated
@@ -72,10 +89,14 @@ type BlockerCore struct {
 	allowIPs   []net.IP
 }
 
-// Provision opens the MaxMind databases and pre-compiles all CIDR and IP
-// strings for fast per-request matching.
+// Provision loads block list files, opens the MaxMind databases and
+// pre-compiles all CIDR and IP strings for fast per-request matching.
 func (c *BlockerCore) Provision(ctx caddy.Context) error {
 	c.logger = ctx.Logger()
+
+	if err := c.loadBlockListFiles(); err != nil {
+		return err
+	}
 
 	if c.GeoIPDBPath != "" {
 		r, err := geoip2.Open(c.GeoIPDBPath)
@@ -149,4 +170,94 @@ func (c *BlockerCore) Cleanup() error {
 		_ = r.Close()
 	}
 	return nil
+}
+
+// loadBlockListFiles reads the files configured in BlockASNsFiles,
+// BlockCIDRsFiles and BlockIPsFiles and appends their entries to the
+// corresponding Block* lists. Inline entries come first, followed by
+// file-loaded entries in file order. Duplicates are not removed.
+func (c *BlockerCore) loadBlockListFiles() error {
+	if len(c.BlockASNsFiles) > 0 {
+		entries, err := readListFiles("block_asns_file", c.BlockASNsFiles)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			asn, err := parseASN(e.value)
+			if err != nil {
+				return fmt.Errorf("block_asns_file: %s: invalid ASN %q: %v", e.source, e.value, err)
+			}
+			if asn == 0 {
+				return fmt.Errorf("block_asns_file: %s: invalid ASN %q: must be > 0", e.source, e.value)
+			}
+			c.BlockASNs = append(c.BlockASNs, asn)
+		}
+	}
+
+	if len(c.BlockCIDRsFiles) > 0 {
+		entries, err := readListFiles("block_cidrs_file", c.BlockCIDRsFiles)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if _, _, err := net.ParseCIDR(e.value); err != nil {
+				return fmt.Errorf("block_cidrs_file: %s: invalid CIDR %q: %v", e.source, e.value, err)
+			}
+			c.BlockCIDRs = append(c.BlockCIDRs, e.value)
+		}
+	}
+
+	if len(c.BlockIPsFiles) > 0 {
+		entries, err := readListFiles("block_ips_file", c.BlockIPsFiles)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if net.ParseIP(e.value) == nil {
+				return fmt.Errorf("block_ips_file: %s: invalid IP address %q", e.source, e.value)
+			}
+			c.BlockIPs = append(c.BlockIPs, e.value)
+		}
+	}
+
+	return nil
+}
+
+// listEntry is a single value read from a block_*_file file, along with its
+// origin ("<path>:<line>") for error messages.
+type listEntry struct {
+	value  string
+	source string
+}
+
+// readListFiles reads values from the given files. Each file holds
+// whitespace-separated values, one or more per line; '#' starts a comment that
+// runs to the end of the line. Blank lines are ignored. Relative paths are
+// resolved against the process working directory.
+func readListFiles(name string, paths []string) ([]listEntry, error) {
+	var entries []listEntry
+	for _, path := range paths {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		for i, line := range strings.Split(string(body), "\n") {
+			if idx := strings.IndexByte(line, '#'); idx >= 0 {
+				line = line[:idx]
+			}
+			source := fmt.Sprintf("%s:%d", path, i+1)
+			for _, field := range strings.Fields(line) {
+				entries = append(entries, listEntry{value: field, source: source})
+			}
+		}
+	}
+	return entries, nil
+}
+
+func parseASN(arg string) (uint, error) {
+	asn, err := strconv.ParseUint(arg, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint(asn), nil
 }

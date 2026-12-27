@@ -4,7 +4,6 @@ go 1.26.0
 
 require (
 	github.com/caddyserver/caddy/v2 v2.11.9
-	github.com/mholt/caddy-l4 v0.1.2
 	github.com/oschwald/geoip2-golang v1.13.0
 	go.uber.org/zap v1.28.0
 )

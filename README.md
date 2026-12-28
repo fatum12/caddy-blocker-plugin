@@ -19,13 +19,13 @@ IPv4 and IPv6 are fully supported throughout.
 ### With xcaddy (recommended)
 
 ```bash
-xcaddy build --with github.com/fuomag9/caddy-blocker-plugin
+xcaddy build --with github.com/fatum12/caddy-blocker-plugin
 ```
 
 ### Standalone binary
 
 ```bash
-git clone https://github.com/fuomag9/caddy-blocker-plugin
+git clone https://github.com/fatum12/caddy-blocker-plugin
 cd caddy-blocker-plugin
 go build -o caddy ./cmd/caddy
 ```

@@ -1,4 +1,4 @@
-module github.com/fuomag9/caddy-blocker-plugin
+module github.com/fatum12/caddy-blocker-plugin
 
 go 1.26.0
 

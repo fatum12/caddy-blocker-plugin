@@ -1,7 +1,6 @@
 package caddyblocker
 
 import (
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,9 +12,8 @@ func TestValidate_validConfig(t *testing.T) {
 			BlockCountries:  []string{"CN", "RU"},
 			BlockContinents: []string{"AS"},
 			BlockASNs:       []uint{12345},
-			BlockCIDRs:      []string{"10.0.0.0/8"},
-			BlockIPs:        []string{"1.2.3.4"},
-			AllowIPs:        []string{"5.6.7.8"},
+			BlockIPs:        []string{"1.2.3.4", "10.0.0.0/8"},
+			AllowIPs:        []string{"5.6.7.8", "192.0.2.0/24"},
 		},
 		ResponseStatus: 403,
 	}
@@ -77,8 +75,8 @@ func (n *nextHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) error {
 
 func TestServeHTTP_allowedIP_passesThrough(t *testing.T) {
 	b := &Blocker{}
-	b.allowIPs = []net.IP{net.ParseIP("1.2.3.4")}
-	b.blockIPs = []net.IP{net.ParseIP("1.2.3.4")} // block also set — allow wins
+	b.allowSet = mustIPSet(t, "1.2.3.4")
+	b.blockSet = mustIPSet(t, "1.2.3.4") // block also set — allow wins
 
 	next := &nextHandler{}
 	req := httptest.NewRequest("GET", "/", nil)
@@ -95,7 +93,7 @@ func TestServeHTTP_allowedIP_passesThrough(t *testing.T) {
 
 func TestServeHTTP_blockedIP_returns403(t *testing.T) {
 	b := &Blocker{}
-	b.blockIPs = []net.IP{net.ParseIP("9.9.9.9")}
+	b.blockSet = mustIPSet(t, "9.9.9.9")
 
 	next := &nextHandler{}
 	req := httptest.NewRequest("GET", "/", nil)
@@ -115,8 +113,8 @@ func TestServeHTTP_blockedIP_returns403(t *testing.T) {
 
 func TestServeHTTP_trustedProxySpoofedXFF_usesRightmostUntrusted(t *testing.T) {
 	b := &Blocker{}
-	b.trustedIPs = []net.IP{net.ParseIP("127.0.0.1")}
-	b.blockIPs = []net.IP{net.ParseIP("9.9.9.9")}
+	b.trustedSet = mustIPSet(t, "127.0.0.1")
+	b.blockSet = mustIPSet(t, "9.9.9.9")
 
 	next := &nextHandler{}
 	req := httptest.NewRequest("GET", "/", nil)
@@ -137,7 +135,7 @@ func TestServeHTTP_trustedProxySpoofedXFF_usesRightmostUntrusted(t *testing.T) {
 
 func TestServeHTTP_indeterminateClientIP_failOpenByDefault(t *testing.T) {
 	b := &Blocker{}
-	b.trustedIPs = []net.IP{net.ParseIP("127.0.0.1")}
+	b.trustedSet = mustIPSet(t, "127.0.0.1")
 
 	next := &nextHandler{}
 	req := httptest.NewRequest("GET", "/", nil)
@@ -154,7 +152,7 @@ func TestServeHTTP_indeterminateClientIP_failOpenByDefault(t *testing.T) {
 
 func TestServeHTTP_indeterminateClientIP_failClosed(t *testing.T) {
 	b := &Blocker{FailClosed: true}
-	b.trustedIPs = []net.IP{net.ParseIP("127.0.0.1")}
+	b.trustedSet = mustIPSet(t, "127.0.0.1")
 
 	next := &nextHandler{}
 	req := httptest.NewRequest("GET", "/", nil)
@@ -177,7 +175,7 @@ func TestServeHTTP_customStatusAndBody(t *testing.T) {
 		ResponseStatus: 451,
 		ResponseBody:   "Unavailable For Legal Reasons",
 	}
-	b.blockIPs = []net.IP{net.ParseIP("9.9.9.9")}
+	b.blockSet = mustIPSet(t, "9.9.9.9")
 
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "9.9.9.9:1234"
@@ -196,7 +194,7 @@ func TestServeHTTP_customHeaders(t *testing.T) {
 	b := &Blocker{
 		ResponseHeaders: map[string]string{"X-Block-Reason": "ip-block"},
 	}
-	b.blockIPs = []net.IP{net.ParseIP("9.9.9.9")}
+	b.blockSet = mustIPSet(t, "9.9.9.9")
 
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "9.9.9.9:1234"
@@ -210,7 +208,7 @@ func TestServeHTTP_customHeaders(t *testing.T) {
 
 func TestServeHTTP_redirectURL(t *testing.T) {
 	b := &Blocker{RedirectURL: "https://example.com/blocked"}
-	b.blockIPs = []net.IP{net.ParseIP("9.9.9.9")}
+	b.blockSet = mustIPSet(t, "9.9.9.9")
 
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "9.9.9.9:1234"
@@ -242,7 +240,7 @@ func TestServeHTTP_asnBlockWithIPAllowException(t *testing.T) {
 	b := &Blocker{}
 	b.BlockASNs = []uint{12345}
 	b.asnDB = &mockASNReader{asn: 12345}
-	b.allowIPs = []net.IP{net.ParseIP("1.2.3.4")}
+	b.allowSet = mustIPSet(t, "1.2.3.4")
 
 	next := &nextHandler{}
 	req := httptest.NewRequest("GET", "/", nil)

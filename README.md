@@ -67,16 +67,13 @@ The plugin is configured as a JSON handler with the name `"blocker"` inside a Ca
   "block_continents":  ["AF"],
   "block_asns":        [12345, 67890],
   "block_asns_files":  ["/etc/caddy/blocked-asns.txt"],
-  "block_cidrs":       ["192.0.2.0/24", "198.51.100.0/24"],
-  "block_cidrs_files": ["/etc/caddy/blocked-cidrs.txt"],
-  "block_ips":         ["203.0.113.1"],
-  "block_ips_files":   ["/etc/caddy/blocked-ips.txt"],
+  "block_ips":         ["203.0.113.1", "192.0.2.0/24", "2001:db8::/32"],
+  "block_ips_files":   ["/etc/caddy/blocked-rules.txt"],
 
   "allow_countries":   ["US"],
   "allow_continents":  [],
   "allow_asns":        [11111],
-  "allow_cidrs":       ["10.0.0.0/8"],
-  "allow_ips":         ["1.2.3.4"],
+  "allow_ips":         ["1.2.3.4", "10.0.0.0/8"],
 
   "trusted_proxies":   ["127.0.0.1", "10.0.0.0/8"],
   "fail_closed":       false,
@@ -99,15 +96,12 @@ The plugin is configured as a JSON handler with the name `"blocker"` inside a Ca
 | `block_continents` | []string | — | Continent codes to block: `AF` `AN` `AS` `EU` `NA` `OC` `SA` |
 | `block_asns` | []uint | — | Autonomous System Numbers to block |
 | `block_asns_files` | []string | — | Files with whitespace-separated ASNs to block (read during provisioning) |
-| `block_cidrs` | []string | — | CIDR ranges to block |
-| `block_cidrs_files` | []string | — | Files with CIDR ranges to block (read during provisioning) |
-| `block_ips` | []string | — | Individual IP addresses to block |
-| `block_ips_files` | []string | — | Files with IP addresses to block (read during provisioning) |
+| `block_ips` | []string | — | IP addresses and CIDR ranges to block |
+| `block_ips_files` | []string | — | Files with IP addresses and/or CIDR ranges to block (read during provisioning) |
 | `allow_countries` | []string | — | Country codes to allow (wins over block rules) |
 | `allow_continents` | []string | — | Continent codes to allow (wins over block rules) |
 | `allow_asns` | []uint | — | ASNs to allow (wins over block rules) |
-| `allow_cidrs` | []string | — | CIDR ranges to allow (wins over block rules) |
-| `allow_ips` | []string | — | Individual IPs to allow (wins over block rules) |
+| `allow_ips` | []string | — | IP addresses and CIDR ranges to allow (wins over block rules) |
 | `trusted_proxies` | []string | — | IPs or CIDRs of trusted reverse proxies for `X-Forwarded-For` |
 | `fail_closed` | bool | `false` | If `true`, block requests when client IP cannot be determined from trusted proxy headers |
 | `disable_logging` | bool | `false` | If `true`, suppresses INFO log entries for blocked requests |
@@ -135,13 +129,11 @@ example.com {
 		block_countries CN RU KP
 		block_continents AF
 		block_asns 12345 67890
-		block_cidrs 192.0.2.0/24 2001:db8::/32
-		block_ips 203.0.113.1
+		block_ips 203.0.113.1 192.0.2.0/24 2001:db8::/32
 
 		allow_countries US
 		allow_asns 11111
-		allow_cidrs 10.0.0.0/8
-		allow_ips 1.2.3.4
+		allow_ips 1.2.3.4 10.0.0.0/8
 
 		trusted_proxies 127.0.0.1 10.0.0.0/8
 		fail_closed false
@@ -176,16 +168,13 @@ optional matcher as the first argument (`blocker @internal { ... }`,
 | `block_countries` | `<code>...` | `block_countries` |
 | `block_continents` | `<code>...` | `block_continents` |
 | `block_asns` | `<asn>...` | `block_asns` |
-| `block_asns_file` | `<path>...` | `block_asns_files` |
-| `block_cidrs` | `<cidr>...` | `block_cidrs` |
-| `block_cidrs_file` | `<path>...` | `block_cidrs_files` |
-| `block_ips` | `<ip>...` | `block_ips` |
-| `block_ips_file` | `<path>...` | `block_ips_files` |
+| `block_asns_files` | `<path>...` | `block_asns_files` |
+| `block_ips` | `<ip\|cidr>...` | `block_ips` |
+| `block_ips_files` | `<path>...` | `block_ips_files` |
 | `allow_countries` | `<code>...` | `allow_countries` |
 | `allow_continents` | `<code>...` | `allow_continents` |
 | `allow_asns` | `<asn>...` | `allow_asns` |
-| `allow_cidrs` | `<cidr>...` | `allow_cidrs` |
-| `allow_ips` | `<ip>...` | `allow_ips` |
+| `allow_ips` | `<ip\|cidr>...` | `allow_ips` |
 | `trusted_proxies` | `<ip\|cidr>...` | `trusted_proxies` |
 | `fail_closed` | `true\|false` | `fail_closed` |
 | `disable_logging` | `true\|false` | `disable_logging` |
@@ -211,18 +200,19 @@ Rules:
 
 ### Loading lists from files
 
-`block_asns_file`, `block_cidrs_file`, and `block_ips_file` store the paths
-from one or more files in `block_asns_files`, `block_cidrs_files`, and
-`block_ips_files`. During provisioning, the entries read from those files are
-appended to the corresponding `block_*` list:
+`block_asns_files` and `block_ips_files` store the paths from one or more files
+in `block_asns_files` and `block_ips_files`. During provisioning, the entries
+read from those files are appended to `block_asns` and `block_ips`
+respectively. Both `block_ips` and `block_ips_files` (and `allow_ips`) accept
+individual IP addresses and CIDR ranges, including mixed entries in the same
+file:
 
 ```caddyfile
 blocker {
-	block_asns_file /etc/caddy/blocked-asns.txt
-	block_cidrs_file /etc/caddy/blocked-cidrs.txt /etc/caddy/extra-cidrs.txt
-	block_cidrs_file /etc/caddy/more-cidrs.txt
-	block_ips_file /etc/caddy/blocked-ips.txt
-	block_ips 203.0.113.1
+	block_asns_files /etc/caddy/blocked-asns.txt
+	block_ips_files /etc/caddy/blocked-rules.txt /etc/caddy/extra-rules.txt
+	block_ips_files /etc/caddy/more-rules.txt
+	block_ips 203.0.113.1 192.0.2.0/24
 }
 ```
 
@@ -237,7 +227,8 @@ blocker {
   configuration is provisioned.
 - Values are validated during provisioning: an invalid ASN, CIDR, or IP fails
   configuration loading with the file path and line number, for example
-  `block_cidrs_file: /etc/caddy/blocked-cidrs.txt:12: invalid CIDR "..."`.
+  `block_ips_files: /etc/caddy/blocked-rules.txt:12: invalid CIDR "..."` or
+  `block_ips_files: /etc/caddy/blocked-rules.txt:14: invalid IP address "..."`.
 - Inline entries come first and file-loaded entries are appended in file
   order; duplicates are not removed.
 
@@ -296,7 +287,7 @@ For every request:
   "handler": "blocker",
   "asn_db": "/usr/share/GeoIP/GeoLite2-ASN.mmdb",
   "block_asns": [12345],
-  "allow_cidrs": ["203.0.113.0/24"],
+  "allow_ips": ["203.0.113.0/24"],
   "response_status": 403
 }
 ```

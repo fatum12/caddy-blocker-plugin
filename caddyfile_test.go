@@ -144,13 +144,11 @@ func TestParseAllSubdirectives(t *testing.T) {
 		block_countries CN RU KP
 		block_continents AF AN
 		block_asns 12345 67890
-		block_cidrs 192.0.2.0/24 2001:db8::/32
-		block_ips 203.0.113.1 2001:db8::1
+		block_ips 192.0.2.0/24 203.0.113.1 2001:db8::/32 2001:db8::1
 		allow_countries US
 		allow_continents EU
 		allow_asns 11111
-		allow_cidrs 10.0.0.0/8
-		allow_ips 1.2.3.4
+		allow_ips 10.0.0.0/8 1.2.3.4
 		trusted_proxies 127.0.0.1 10.0.0.0/8
 		fail_closed true
 		disable_logging true
@@ -176,13 +174,11 @@ func TestParseAllSubdirectives(t *testing.T) {
 		"block_countries": ["CN", "RU", "KP"],
 		"block_continents": ["AF", "AN"],
 		"block_asns": [12345, 67890],
-		"block_cidrs": ["192.0.2.0/24", "2001:db8::/32"],
-		"block_ips": ["203.0.113.1", "2001:db8::1"],
+		"block_ips": ["192.0.2.0/24", "203.0.113.1", "2001:db8::/32", "2001:db8::1"],
 		"allow_countries": ["US"],
 		"allow_continents": ["EU"],
 		"allow_asns": [11111],
-		"allow_cidrs": ["10.0.0.0/8"],
-		"allow_ips": ["1.2.3.4"],
+		"allow_ips": ["10.0.0.0/8", "1.2.3.4"],
 		"trusted_proxies": ["127.0.0.1", "10.0.0.0/8"],
 		"fail_closed": true,
 		"disable_logging": true,
@@ -264,45 +260,39 @@ func TestBlockFileSubdirectives(t *testing.T) {
 	// do not exist.
 	dir := t.TempDir()
 	asnsFile := filepath.Join(dir, "asns.txt")
-	cidrsFile := filepath.Join(dir, "cidrs.txt")
-	ipsFile := filepath.Join(dir, "ips.txt")
+	rulesFile := filepath.Join(dir, "rules.txt")
 
 	input := fmt.Sprintf(`%s {
 	blocker {
 		block_asns 42
-		block_asns_file %s
-		block_cidrs_file %s
-		block_ips 203.0.113.9
-		block_ips_file %s
+		block_asns_files %s
+		block_ips 203.0.113.9 192.0.2.0/24
+		block_ips_files %s
 	}
-}`, testSite, asnsFile, cidrsFile, ipsFile)
+}`, testSite, asnsFile, rulesFile)
 
 	assertJSONEqual(t, blockerHandlerFrom(t, input), fmt.Sprintf(`{
 		"handler": "blocker",
 		"block_asns": [42],
 		"block_asns_files": [%q],
-		"block_cidrs_files": [%q],
-		"block_ips": ["203.0.113.9"],
+		"block_ips": ["203.0.113.9", "192.0.2.0/24"],
 		"block_ips_files": [%q]
-	}`, asnsFile, cidrsFile, ipsFile))
+	}`, asnsFile, rulesFile))
 }
 
 func TestBlockFileMultiplePathsAndRepeat(t *testing.T) {
 	input := fmt.Sprintf(`%s {
 	blocker {
-		block_ips_file /etc/caddy/ips1.txt /etc/caddy/ips2.txt
-		block_ips_file /etc/caddy/ips3.txt
-		block_asns_file /etc/caddy/asns1.txt /etc/caddy/asns2.txt
-		block_cidrs_file /etc/caddy/cidrs1.txt
-		block_cidrs_file /etc/caddy/cidrs2.txt
+		block_ips_files /etc/caddy/ips1.txt /etc/caddy/ips2.txt
+		block_ips_files /etc/caddy/ips3.txt
+		block_asns_files /etc/caddy/asns1.txt /etc/caddy/asns2.txt
 	}
 }`, testSite)
 
 	assertJSONEqual(t, blockerHandlerFrom(t, input), `{
 		"handler": "blocker",
 		"block_ips_files": ["/etc/caddy/ips1.txt", "/etc/caddy/ips2.txt", "/etc/caddy/ips3.txt"],
-		"block_asns_files": ["/etc/caddy/asns1.txt", "/etc/caddy/asns2.txt"],
-		"block_cidrs_files": ["/etc/caddy/cidrs1.txt", "/etc/caddy/cidrs2.txt"]
+		"block_asns_files": ["/etc/caddy/asns1.txt", "/etc/caddy/asns2.txt"]
 	}`)
 }
 
@@ -389,16 +379,13 @@ func TestParseErrors(t *testing.T) {
 		{"block_asns without argument", []string{"block_asns"}, "block_asns"},
 		{"block_asns invalid number", []string{"block_asns 123 abc"}, "block_asns"},
 		{"block_asns negative number", []string{"block_asns -1"}, "block_asns"},
-		{"block_cidrs without argument", []string{"block_cidrs"}, "block_cidrs"},
 		{"block_ips without argument", []string{"block_ips"}, "block_ips"},
-		{"block_asns_file without path", []string{"block_asns_file"}, "block_asns_file"},
-		{"block_cidrs_file without path", []string{"block_cidrs_file"}, "block_cidrs_file"},
-		{"block_ips_file without path", []string{"block_ips_file"}, "block_ips_file"},
+		{"block_asns_files without path", []string{"block_asns_files"}, "block_asns_files"},
+		{"block_ips_files without path", []string{"block_ips_files"}, "block_ips_files"},
 		{"allow_countries without argument", []string{"allow_countries"}, "allow_countries"},
 		{"allow_continents without argument", []string{"allow_continents"}, "allow_continents"},
 		{"allow_asns without argument", []string{"allow_asns"}, "allow_asns"},
 		{"allow_asns invalid number", []string{"allow_asns 11111 x"}, "allow_asns"},
-		{"allow_cidrs without argument", []string{"allow_cidrs"}, "allow_cidrs"},
 		{"allow_ips without argument", []string{"allow_ips"}, "allow_ips"},
 		{"trusted_proxies without argument", []string{"trusted_proxies"}, "trusted_proxies"},
 

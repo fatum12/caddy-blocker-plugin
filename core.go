@@ -2,15 +2,16 @@ package caddyblocker
 
 import (
 	"fmt"
-	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/oschwald/geoip2-golang"
+	"github.com/oschwald/geoip2-golang/v2"
 	"go.uber.org/zap"
+	"go4.org/netipx"
 )
 
 var countryCodeRe = regexp.MustCompile(`^[A-Z]{2}$`)
@@ -49,29 +50,24 @@ type BlockerCore struct {
 	// comments running to the end of the line.
 	BlockASNsFiles []string `json:"block_asns_files,omitempty"`
 
-	// BlockCIDRs lists CIDR ranges whose traffic should be blocked
-	// (e.g. ["192.0.2.0/24", "2001:db8::/32"]).
-	BlockCIDRs []string `json:"block_cidrs,omitempty"`
-
-	// BlockCIDRsFiles lists files containing CIDR ranges to block. Files are
-	// read during Provision and their entries are appended to BlockCIDRs.
-	BlockCIDRsFiles []string `json:"block_cidrs_files,omitempty"`
-
-	// BlockIPs lists individual IP addresses to block.
+	// BlockIPs lists IP addresses and CIDR ranges whose traffic should be
+	// blocked (e.g. ["203.0.113.1", "192.0.2.0/24", "2001:db8::/32"]).
 	BlockIPs []string `json:"block_ips,omitempty"`
 
-	// BlockIPsFiles lists files containing IP addresses to block. Files are
-	// read during Provision and their entries are appended to BlockIPs.
+	// BlockIPsFiles lists files containing IP addresses and CIDR ranges to
+	// block. Files are read during Provision and their entries are appended to
+	// BlockIPs. Each file contains whitespace-separated values with '#'
+	// comments running to the end of the line.
 	BlockIPsFiles []string `json:"block_ips_files,omitempty"`
 
-	// AllowCountries, AllowContinents, AllowASNs, AllowCIDRs, AllowIPs mirror
-	// their Block counterparts but grant access. Allow rules are evaluated
-	// before block rules — a matching allow rule always passes the request
-	// through, regardless of any block rules that would otherwise match.
+	// AllowCountries, AllowContinents, AllowASNs and AllowIPs mirror their
+	// Block counterparts but grant access. Allow rules are evaluated before
+	// block rules — a matching allow rule always passes the request through,
+	// regardless of any block rules that would otherwise match. AllowIPs
+	// accepts both individual IP addresses and CIDR ranges.
 	AllowCountries  []string `json:"allow_countries,omitempty"`
 	AllowContinents []string `json:"allow_continents,omitempty"`
 	AllowASNs       []uint   `json:"allow_asns,omitempty"`
-	AllowCIDRs      []string `json:"allow_cidrs,omitempty"`
 	AllowIPs        []string `json:"allow_ips,omitempty"`
 
 	// DisableLogging suppresses the INFO log entry that is emitted whenever a
@@ -80,13 +76,11 @@ type BlockerCore struct {
 	DisableLogging bool `json:"disable_logging,omitempty"`
 
 	// --- Compiled state (set by Provision, not exported) ---
-	logger     *zap.Logger
-	geoipDB    countryReader
-	asnDB      asnReader
-	blockCIDRs []*net.IPNet
-	allowCIDRs []*net.IPNet
-	blockIPs   []net.IP
-	allowIPs   []net.IP
+	logger   *zap.Logger
+	geoipDB  countryReader
+	asnDB    asnReader
+	blockSet netipx.IPSet
+	allowSet netipx.IPSet
 }
 
 // Provision loads block list files, opens the MaxMind databases and
@@ -119,11 +113,11 @@ func (c *BlockerCore) Provision(ctx caddy.Context) error {
 	}
 
 	var err error
-	c.blockCIDRs, c.blockIPs, err = compileCIDRsAndIPs(c.BlockCIDRs, c.BlockIPs)
+	c.blockSet, err = compileIPSet(c.BlockIPs)
 	if err != nil {
 		return fmt.Errorf("block rules: %w", err)
 	}
-	c.allowCIDRs, c.allowIPs, err = compileCIDRsAndIPs(c.AllowCIDRs, c.AllowIPs)
+	c.allowSet, err = compileIPSet(c.AllowIPs)
 	if err != nil {
 		return fmt.Errorf("allow rules: %w", err)
 	}
@@ -133,28 +127,26 @@ func (c *BlockerCore) Provision(ctx caddy.Context) error {
 
 // Validate checks rule config values for correctness.
 func (c *BlockerCore) Validate() error {
-	for _, cc := range append(c.BlockCountries, c.AllowCountries...) {
+	for _, cc := range slices.Concat(c.BlockCountries, c.AllowCountries) {
 		if !countryCodeRe.MatchString(cc) {
 			return fmt.Errorf("invalid country code %q (must be 2 uppercase letters, e.g. \"US\")", cc)
 		}
 	}
 
-	for _, cc := range append(c.BlockContinents, c.AllowContinents...) {
+	for _, cc := range slices.Concat(c.BlockContinents, c.AllowContinents) {
 		if !validContinents[cc] {
 			return fmt.Errorf("invalid continent code %q (must be one of AF, AN, AS, EU, NA, OC, SA)", cc)
 		}
 	}
 
-	for _, asn := range append(c.BlockASNs, c.AllowASNs...) {
-		if asn == 0 {
-			return fmt.Errorf("ASN numbers must be > 0")
-		}
+	if slices.Contains(c.BlockASNs, 0) || slices.Contains(c.AllowASNs, 0) {
+		return fmt.Errorf("ASN numbers must be > 0")
 	}
 
-	if _, _, err := compileCIDRsAndIPs(c.BlockCIDRs, c.BlockIPs); err != nil {
+	if _, err := compileIPSet(c.BlockIPs); err != nil {
 		return fmt.Errorf("block rules: %w", err)
 	}
-	if _, _, err := compileCIDRsAndIPs(c.AllowCIDRs, c.AllowIPs); err != nil {
+	if _, err := compileIPSet(c.AllowIPs); err != nil {
 		return fmt.Errorf("allow rules: %w", err)
 	}
 
@@ -163,58 +155,45 @@ func (c *BlockerCore) Validate() error {
 
 // Cleanup closes the MaxMind database handles.
 func (c *BlockerCore) Cleanup() error {
-	if r, ok := c.geoipDB.(*geoip2.Reader); ok && r != nil {
-		_ = r.Close()
+	if c.geoipDB != nil {
+		_ = c.geoipDB.Close()
 	}
-	if r, ok := c.asnDB.(*geoip2.Reader); ok && r != nil {
-		_ = r.Close()
+	if c.asnDB != nil {
+		_ = c.asnDB.Close()
 	}
 	return nil
 }
 
-// loadBlockListFiles reads the files configured in BlockASNsFiles,
-// BlockCIDRsFiles and BlockIPsFiles and appends their entries to the
-// corresponding Block* lists. Inline entries come first, followed by
-// file-loaded entries in file order. Duplicates are not removed.
+// loadBlockListFiles reads the files configured in BlockASNsFiles and
+// BlockIPsFiles and appends their entries to the corresponding Block* lists.
+// Inline entries come first, followed by file-loaded entries in file order.
+// Duplicates are not removed.
 func (c *BlockerCore) loadBlockListFiles() error {
 	if len(c.BlockASNsFiles) > 0 {
-		entries, err := readListFiles("block_asns_file", c.BlockASNsFiles)
+		entries, err := readListFiles("block_asns_files", c.BlockASNsFiles)
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
 			asn, err := parseASN(e.value)
 			if err != nil {
-				return fmt.Errorf("block_asns_file: %s: invalid ASN %q: %v", e.source, e.value, err)
+				return fmt.Errorf("block_asns_files: %s: invalid ASN %q: %v", e.source, e.value, err)
 			}
 			if asn == 0 {
-				return fmt.Errorf("block_asns_file: %s: invalid ASN %q: must be > 0", e.source, e.value)
+				return fmt.Errorf("block_asns_files: %s: invalid ASN %q: must be > 0", e.source, e.value)
 			}
 			c.BlockASNs = append(c.BlockASNs, asn)
 		}
 	}
 
-	if len(c.BlockCIDRsFiles) > 0 {
-		entries, err := readListFiles("block_cidrs_file", c.BlockCIDRsFiles)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if _, _, err := net.ParseCIDR(e.value); err != nil {
-				return fmt.Errorf("block_cidrs_file: %s: invalid CIDR %q: %v", e.source, e.value, err)
-			}
-			c.BlockCIDRs = append(c.BlockCIDRs, e.value)
-		}
-	}
-
 	if len(c.BlockIPsFiles) > 0 {
-		entries, err := readListFiles("block_ips_file", c.BlockIPsFiles)
+		entries, err := readListFiles("block_ips_files", c.BlockIPsFiles)
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
-			if net.ParseIP(e.value) == nil {
-				return fmt.Errorf("block_ips_file: %s: invalid IP address %q", e.source, e.value)
+			if _, _, err := parseIPRule(e.value); err != nil {
+				return fmt.Errorf("block_ips_files: %s: %v", e.source, err)
 			}
 			c.BlockIPs = append(c.BlockIPs, e.value)
 		}
@@ -223,7 +202,7 @@ func (c *BlockerCore) loadBlockListFiles() error {
 	return nil
 }
 
-// listEntry is a single value read from a block_*_file file, along with its
+// listEntry is a single value read from a block_*_files file, along with its
 // origin ("<path>:<line>") for error messages.
 type listEntry struct {
 	value  string
@@ -246,7 +225,7 @@ func readListFiles(name string, paths []string) ([]listEntry, error) {
 				line = line[:idx]
 			}
 			source := fmt.Sprintf("%s:%d", path, i+1)
-			for _, field := range strings.Fields(line) {
+			for field := range strings.FieldsSeq(line) {
 				entries = append(entries, listEntry{value: field, source: source})
 			}
 		}

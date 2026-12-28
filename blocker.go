@@ -2,13 +2,13 @@ package caddyblocker
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
+	"go4.org/netipx"
 )
 
 func init() {
@@ -62,8 +62,7 @@ type Blocker struct {
 	RedirectURL string `json:"redirect_url,omitempty"`
 
 	// --- Compiled HTTP-specific state (set by Provision, not exported) ---
-	trustedCIDRs []*net.IPNet
-	trustedIPs   []net.IP
+	trustedSet netipx.IPSet
 }
 
 // CaddyModule returns the Caddy module information.
@@ -82,7 +81,7 @@ func (b *Blocker) Provision(ctx caddy.Context) error {
 	}
 
 	var err error
-	b.trustedCIDRs, b.trustedIPs, err = parseMixedIPsAndCIDRs(b.TrustedProxies)
+	b.trustedSet, err = compileIPSet(b.TrustedProxies)
 	if err != nil {
 		return fmt.Errorf("trusted_proxies: %w", err)
 	}
@@ -106,7 +105,7 @@ func (b *Blocker) Validate() error {
 		return fmt.Errorf("response_status must be 100-599, got %d", b.ResponseStatus)
 	}
 
-	if _, _, err := parseMixedIPsAndCIDRs(b.TrustedProxies); err != nil {
+	if _, err := compileIPSet(b.TrustedProxies); err != nil {
 		return fmt.Errorf("trusted_proxies: %w", err)
 	}
 
@@ -122,7 +121,7 @@ func (b *Blocker) Validate() error {
 //  5. Default: pass through.
 func (b *Blocker) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	clientIP := b.extractClientIP(r)
-	if clientIP == nil && b.FailClosed {
+	if !clientIP.IsValid() && b.FailClosed {
 		if !b.DisableLogging && b.logger != nil {
 			b.logger.Info("request blocked",
 				zap.String("plugin", "caddy-blocker"),

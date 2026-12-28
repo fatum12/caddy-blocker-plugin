@@ -4,59 +4,75 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
+
+	"go4.org/netipx"
 )
 
-// compileCIDRsAndIPs parses CIDR strings and IP strings into compiled values.
-// Returns an error if any string is invalid.
-func compileCIDRsAndIPs(cidrStrings []string, ipStrings []string) ([]*net.IPNet, []net.IP, error) {
-	var cidrs []*net.IPNet
-	var ips []net.IP
-
-	for _, s := range cidrStrings {
-		_, ipNet, err := net.ParseCIDR(s)
-		if err != nil {
-			return nil, nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
-		}
-		cidrs = append(cidrs, ipNet)
+// parseIP parses s as an IP address, rejecting scoped IPv6 addresses and
+// normalizing IPv4-mapped IPv6 addresses to IPv4. This preserves the matching
+// semantics of net.ParseIP followed by net.IP.Equal or net.IPNet.Contains.
+func parseIP(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(s)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
 	}
-
-	for _, s := range ipStrings {
-		ip := net.ParseIP(s)
-		if ip == nil {
-			return nil, nil, fmt.Errorf("invalid IP address %q", s)
-		}
-		ips = append(ips, ip)
-	}
-
-	return cidrs, ips, nil
+	return ip.Unmap(), true
 }
 
-// parseMixedIPsAndCIDRs parses a slice of strings where each entry is either a
-// plain IP address (e.g. "127.0.0.1") or a CIDR range (e.g. "10.0.0.0/8").
-// Entries containing "/" are treated as CIDRs; all others as plain IPs.
-// Used for trusted_proxies, which commonly contains a mix of both forms.
-func parseMixedIPsAndCIDRs(entries []string) ([]*net.IPNet, []net.IP, error) {
-	var cidrs []*net.IPNet
-	var ips []net.IP
+// parsePrefix parses a CIDR string and returns its canonical (masked) form.
+func parsePrefix(s string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return prefix.Masked(), nil
+}
+
+// parseIPRule parses a rule entry that may be either a plain IP address
+// (e.g. "127.0.0.1") or a CIDR range (e.g. "10.0.0.0/8"). Entries containing
+// "/" are treated as CIDRs; all others as plain IPs. Exactly one of the
+// returned prefix or address is valid.
+func parseIPRule(s string) (netip.Prefix, netip.Addr, error) {
+	if strings.Contains(s, "/") {
+		prefix, err := parsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, netip.Addr{}, fmt.Errorf("invalid CIDR %q: %w", s, err)
+		}
+		return prefix, netip.Addr{}, nil
+	}
+	ip, ok := parseIP(s)
+	if !ok {
+		return netip.Prefix{}, netip.Addr{}, fmt.Errorf("invalid IP address %q", s)
+	}
+	return netip.Prefix{}, ip, nil
+}
+
+// compileIPSet parses a slice of rule entries, each either an IP address or
+// a CIDR range, into an immutable IPSet. Returns an error if any entry is
+// invalid.
+func compileIPSet(entries []string) (netipx.IPSet, error) {
+	var builder netipx.IPSetBuilder
 
 	for _, s := range entries {
-		if strings.Contains(s, "/") {
-			_, ipNet, err := net.ParseCIDR(s)
-			if err != nil {
-				return nil, nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
-			}
-			cidrs = append(cidrs, ipNet)
+		prefix, ip, err := parseIPRule(s)
+		if err != nil {
+			return netipx.IPSet{}, err
+		}
+		if prefix.IsValid() {
+			builder.AddPrefix(prefix)
 		} else {
-			ip := net.ParseIP(s)
-			if ip == nil {
-				return nil, nil, fmt.Errorf("invalid IP address %q", s)
-			}
-			ips = append(ips, ip)
+			builder.Add(ip)
 		}
 	}
 
-	return cidrs, ips, nil
+	set, err := builder.IPSet()
+	if err != nil {
+		return netipx.IPSet{}, err
+	}
+	return *set, nil
 }
 
 // extractClientIP returns the real client IP for the request.
@@ -70,15 +86,19 @@ func parseMixedIPsAndCIDRs(entries []string) ([]*net.IPNet, []net.IP, error) {
 // the right that is not in trusted_proxies is the real client. This prevents
 // a client from bypassing a block by prepending a spoofed IP to XFF.
 //
-// Returns nil when the client IP cannot be determined (e.g. the direct
-// connection is a trusted proxy but XFF is absent or all its entries are also
-// trusted proxies). The caller handles nil according to fail_closed.
-func (b *Blocker) extractClientIP(r *http.Request) net.IP {
+// Returns the zero netip.Addr when the client IP cannot be determined (e.g. the
+// direct connection is a trusted proxy but XFF is absent or all its entries
+// are also trusted proxies). The caller handles an invalid address according
+// to fail_closed.
+func (b *Blocker) extractClientIP(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	remoteIP := net.ParseIP(host)
+	remoteIP, ok := parseIP(host)
+	if !ok {
+		return netip.Addr{}
+	}
 
 	if b.isTrustedProxy(remoteIP) {
 		xff := r.Header.Get("X-Forwarded-For")
@@ -86,14 +106,15 @@ func (b *Blocker) extractClientIP(r *http.Request) net.IP {
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
 				ip := parseForwardedIP(parts[i])
-				if ip != nil && !b.isTrustedProxy(ip) {
+				if ip.IsValid() && !b.isTrustedProxy(ip) {
 					return ip
 				}
 			}
 		}
 		// All XFF entries were trusted proxies or no XFF header present.
-		// Return nil — indeterminate client IP, caller treats as no-match (fail-open).
-		return nil
+		// Return an invalid address — indeterminate client IP, caller treats
+		// as no-match (fail-open).
+		return netip.Addr{}
 	}
 	return remoteIP
 }
@@ -101,92 +122,72 @@ func (b *Blocker) extractClientIP(r *http.Request) net.IP {
 // parseForwardedIP parses a single comma-separated field from an
 // X-Forwarded-For header. It trims whitespace and strips an optional port
 // suffix (some proxy implementations include port numbers, e.g. "1.2.3.4:567").
-// Returns nil if the field is empty or cannot be parsed as an IP address.
-func parseForwardedIP(part string) net.IP {
+// Returns the zero netip.Addr if the field is empty or cannot be parsed as an
+// IP address.
+func parseForwardedIP(part string) netip.Addr {
 	candidate := strings.TrimSpace(part)
 	if candidate == "" {
-		return nil
+		return netip.Addr{}
 	}
-	if ip := net.ParseIP(candidate); ip != nil {
+	if ip, ok := parseIP(candidate); ok {
 		return ip
 	}
 	if h, _, err := net.SplitHostPort(candidate); err == nil {
-		return net.ParseIP(h)
+		if ip, ok := parseIP(h); ok {
+			return ip
+		}
 	}
-	return nil
+	return netip.Addr{}
 }
 
-// isTrustedProxy reports whether ip matches any entry in trustedIPs or trustedCIDRs.
-func (b *Blocker) isTrustedProxy(ip net.IP) bool {
-	if ip == nil {
+// isTrustedProxy reports whether ip matches any entry in trusted_proxies.
+func (b *Blocker) isTrustedProxy(ip netip.Addr) bool {
+	if !ip.IsValid() {
 		return false
 	}
-	for _, trusted := range b.trustedIPs {
-		if trusted.Equal(ip) {
-			return true
-		}
-	}
-	for _, cidr := range b.trustedCIDRs {
-		if cidr.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return b.trustedSet.Contains(ip.Unmap())
 }
 
 // isAllowed reports whether ip matches any allow rule.
 // An allow match causes the request to pass immediately (bypasses block rules).
-func (c *BlockerCore) isAllowed(ip net.IP) bool {
-	return c.matchesRules(ip,
-		c.allowIPs, c.allowCIDRs,
+func (c *BlockerCore) isAllowed(ip netip.Addr) bool {
+	return c.matchesRules(ip, &c.allowSet,
 		c.AllowASNs, c.AllowCountries, c.AllowContinents,
 	)
 }
 
 // isBlocked reports whether ip matches any block rule.
-func (c *BlockerCore) isBlocked(ip net.IP) bool {
-	return c.matchesRules(ip,
-		c.blockIPs, c.blockCIDRs,
+func (c *BlockerCore) isBlocked(ip netip.Addr) bool {
+	return c.matchesRules(ip, &c.blockSet,
 		c.BlockASNs, c.BlockCountries, c.BlockContinents,
 	)
 }
 
-// matchesRules checks ip against compiled IP/CIDR lists, ASN numbers,
+// matchesRules checks ip against a compiled IP/CIDR set, ASN numbers,
 // country codes, and continent codes. Returns true on the first match.
 // If a required DB reader is nil, those rule types are skipped (fail-open).
 func (c *BlockerCore) matchesRules(
-	ip net.IP,
-	ips []net.IP,
-	cidrs []*net.IPNet,
+	ip netip.Addr,
+	set *netipx.IPSet,
 	asns []uint,
 	countries []string,
 	continents []string,
 ) bool {
-	if ip == nil {
+	if !ip.IsValid() {
 		return false
 	}
+	ip = ip.Unmap()
 
-	// Exact IP match
-	for _, ruleIP := range ips {
-		if ruleIP.Equal(ip) {
-			return true
-		}
-	}
-
-	// CIDR containment
-	for _, cidr := range cidrs {
-		if cidr.Contains(ip) {
-			return true
-		}
+	// Exact IP and CIDR match
+	if set.Contains(ip) {
+		return true
 	}
 
 	// ASN match (requires asnDB)
 	if len(asns) > 0 && c.asnDB != nil {
 		if record, err := c.asnDB.ASN(ip); err == nil {
-			for _, asn := range asns {
-				if uint(record.AutonomousSystemNumber) == asn {
-					return true
-				}
+			if slices.Contains(asns, record.AutonomousSystemNumber) {
+				return true
 			}
 		}
 	}
@@ -194,15 +195,11 @@ func (c *BlockerCore) matchesRules(
 	// Country / continent match (requires geoipDB)
 	if (len(countries) > 0 || len(continents) > 0) && c.geoipDB != nil {
 		if record, err := c.geoipDB.Country(ip); err == nil {
-			for _, country := range countries {
-				if record.Country.IsoCode == country {
-					return true
-				}
+			if slices.Contains(countries, record.Country.ISOCode) {
+				return true
 			}
-			for _, continent := range continents {
-				if record.Continent.Code == continent {
-					return true
-				}
+			if slices.Contains(continents, record.Continent.Code) {
+				return true
 			}
 		}
 	}

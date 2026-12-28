@@ -42,8 +42,8 @@ func init() {
 //	}
 //
 // The block_*_files subdirectives store the given paths in the JSON config;
-// the files are read during provisioning. Relative file paths are resolved
-// against the process working directory.
+// the files are read during provisioning and watched for changes. Relative
+// file paths are resolved against the process working directory.
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	b := new(Blocker)
 	if err := parseBlocker(h, b); err != nil {
@@ -78,7 +78,8 @@ func parseBlocker(h httpcaddyfile.Helper, b *Blocker) error {
 	}
 
 	// File-backed list subdirectives: every argument is a path to a file
-	// whose entries are loaded during provisioning.
+	// whose entries are loaded during provisioning and reloaded when the
+	// file changes.
 	fileLists := map[string]*[]string{
 		"block_asns_files": &b.BlockASNsFiles,
 		"block_ips_files":  &b.BlockIPsFiles,

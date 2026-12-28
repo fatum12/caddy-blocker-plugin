@@ -221,14 +221,26 @@ blocker {
   LF and CRLF line endings are accepted. An empty file adds nothing.
 - Files are read during provisioning (`caddy run`, `caddy reload`,
   `caddy validate`), not during adaptation. `caddy adapt` writes the file
-  paths to the JSON config; changes to the files take effect on the next
-  run/reload/validate.
+  paths to the JSON config.
+- `block_asns_files` and `block_ips_files` are watched at runtime using
+  `fsnotify`. Write, create, or rename events for these files are reloaded
+  automatically without restarting or reloading Caddy; changes to other files
+  in the same directory are ignored. Atomic replacement (temp file + rename)
+  is supported. A symlinked list file is reloaded whether the link or its
+  target is replaced.
+- If a refreshed file cannot be read or contains an invalid entry, the plugin
+  logs a warning and keeps the last valid rules. Events other than write,
+  create, and rename (remove/chmod) do not trigger reloads.
+- If the files cannot be watched (for example, because of inotify limits),
+  the plugin logs a warning and keeps the rules loaded during provisioning
+  until the next run/reload/validate.
 - Relative paths are resolved against the process working directory when the
   configuration is provisioned.
 - Values are validated during provisioning: an invalid ASN, CIDR, or IP fails
   configuration loading with the file path and line number, for example
   `block_ips_files: /etc/caddy/blocked-rules.txt:12: invalid CIDR "..."` or
   `block_ips_files: /etc/caddy/blocked-rules.txt:14: invalid IP address "..."`.
+  At runtime, invalid updates are ignored and keep the previous rules.
 - Inline entries come first and file-loaded entries are appended in file
   order; duplicates are not removed.
 
@@ -352,7 +364,13 @@ Set `trusted_proxies` to the IP(s) or CIDR(s) of your upstream proxy (e.g. nginx
 Both plain IPs and CIDR notation are accepted:
 
 ```json
-"trusted_proxies": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12"]
+{
+  "trusted_proxies": [
+    "127.0.0.1",
+    "10.0.0.0/8",
+    "172.16.0.0/12"
+  ]
+}
 ```
 
 ---

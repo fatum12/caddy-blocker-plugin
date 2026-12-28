@@ -150,6 +150,7 @@ func (b *Blocker) isTrustedProxy(ip netip.Addr) bool {
 
 // isAllowed reports whether ip matches any allow rule.
 // An allow match causes the request to pass immediately (bypasses block rules).
+// Allow rules are never modified after Provision, so no locking is needed.
 func (c *BlockerCore) isAllowed(ip netip.Addr) bool {
 	return c.matchesRules(ip, &c.allowSet,
 		c.AllowASNs, c.AllowCountries, c.AllowContinents,
@@ -158,6 +159,9 @@ func (c *BlockerCore) isAllowed(ip netip.Addr) bool {
 
 // isBlocked reports whether ip matches any block rule.
 func (c *BlockerCore) isBlocked(ip netip.Addr) bool {
+	c.rulesMu.RLock()
+	defer c.rulesMu.RUnlock()
+
 	return c.matchesRules(ip, &c.blockSet,
 		c.BlockASNs, c.BlockCountries, c.BlockContinents,
 	)

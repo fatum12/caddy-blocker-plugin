@@ -138,39 +138,39 @@ func TestProvisionBlockFilesErrors(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		core        BlockerCore
+		newBlocker  func() *Blocker
 		wantSubstrs []string
 	}{
 		{
 			name:        "missing file",
-			core:        BlockerCore{BlockIPsFiles: []string{missing}},
+			newBlocker:  func() *Blocker { return &Blocker{BlockerCore: BlockerCore{BlockIPsFiles: []string{missing}}} },
 			wantSubstrs: []string{"block_ips_files", missing},
 		},
 		{
 			name:        "invalid ASN reports file and line",
-			core:        BlockerCore{BlockASNsFiles: []string{badASN}},
+			newBlocker:  func() *Blocker { return &Blocker{BlockerCore: BlockerCore{BlockASNsFiles: []string{badASN}}} },
 			wantSubstrs: []string{"block_asns_files", badASN + ":3:", `invalid ASN "not-an-asn"`},
 		},
 		{
 			name:        "zero ASN reports file and line",
-			core:        BlockerCore{BlockASNsFiles: []string{zeroASN}},
+			newBlocker:  func() *Blocker { return &Blocker{BlockerCore: BlockerCore{BlockASNsFiles: []string{zeroASN}}} },
 			wantSubstrs: []string{"block_asns_files", zeroASN + ":1:", `invalid ASN "0"`},
 		},
 		{
 			name:        "invalid CIDR reports file and line",
-			core:        BlockerCore{BlockIPsFiles: []string{badCIDR}},
+			newBlocker:  func() *Blocker { return &Blocker{BlockerCore: BlockerCore{BlockIPsFiles: []string{badCIDR}}} },
 			wantSubstrs: []string{"block_ips_files", badCIDR + ":2:", `invalid CIDR "192.0.2.999/24"`},
 		},
 		{
 			name:        "invalid IP reports file and line",
-			core:        BlockerCore{BlockIPsFiles: []string{badIP}},
+			newBlocker:  func() *Blocker { return &Blocker{BlockerCore: BlockerCore{BlockIPsFiles: []string{badIP}}} },
 			wantSubstrs: []string{"block_ips_files", badIP + ":2:", `invalid IP address "not-an-ip"`},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			b := &Blocker{BlockerCore: tt.core}
+			b := tt.newBlocker()
 			err := b.Provision(caddy.Context{})
 			if err == nil {
 				t.Fatal("expected an error, got none")

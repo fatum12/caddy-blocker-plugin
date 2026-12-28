@@ -12,7 +12,7 @@ import (
 )
 
 func init() {
-	caddy.RegisterModule(Blocker{})
+	caddy.RegisterModule(&Blocker{})
 }
 
 // Blocker is a Caddy HTTP middleware that blocks or allows requests based on
@@ -66,7 +66,7 @@ type Blocker struct {
 }
 
 // CaddyModule returns the Caddy module information.
-func (Blocker) CaddyModule() caddy.ModuleInfo {
+func (*Blocker) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "http.handlers.blocker",
 		New: func() caddy.Module { return new(Blocker) },
